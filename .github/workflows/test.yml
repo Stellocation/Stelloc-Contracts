@@ -7,6 +7,10 @@ on:
   schedule:
     - cron: '20 3 * * *'
 
+concurrency:
+  group: contract-assurance-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -47,10 +51,17 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/check-immutable.py
+          python3 scripts/inspect_wasm.py --wasm target/wasm32v1-none/release/stelloc_contracts.wasm
           cargo test --locked --lib resource_metered_allocation_payment_and_worst_case_policy -- --nocapture | tee /tmp/stelloc-resource-bench.log
           python3 scripts/check-benchmarks.py \
             --log /tmp/stelloc-resource-bench.log \
             --wasm target/wasm32v1-none/release/stelloc_contracts.wasm
+      - name: Generate deterministic source and Wasm candidate provenance and SBOM
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/provenance.py --wasm target/wasm32v1-none/release/stelloc_contracts.wasm --out artifacts/provenance.json --sbom artifacts/sbom.cdx.json
+          python3 scripts/provenance.py --verify --wasm target/wasm32v1-none/release/stelloc_contracts.wasm --out artifacts/provenance.json --sbom artifacts/sbom.cdx.json
       - name: Publish the unreviewed candidate Wasm (not for Mainnet)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -58,8 +69,10 @@ jobs:
           path: |
             target/wasm32v1-none/release/stelloc_contracts.wasm
             docs/security/independent-audit-gate.md
+            artifacts/provenance.json
+            artifacts/sbom.cdx.json
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 90
 
   dependency-audit:
     runs-on: ubuntu-latest
@@ -75,8 +88,14 @@ jobs:
           toolchain: 1.100.1
       - name: Install cargo-audit
         run: cargo +1.100.1 install cargo-audit --locked --version 0.23.0
-      - name: Check advisories with documented exception policy
+      - name: Check unexpired advisory exceptions and lock integrity
+        run: python3 scripts/security-gate.py
+      - name: Check all dependency security advisories
         run: cargo audit
+      - name: Install locked cargo-deny license and source scanner
+        run: cargo +1.100.1 install cargo-deny --locked --version 0.18.9
+      - name: Deny disallowed dependency licenses and sources
+        run: cargo deny --locked check licenses sources
   audit-fixtures:
     runs-on: ubuntu-latest
     steps:
@@ -85,6 +104,7 @@ jobs:
         run: |
           python3 scripts/verify_audit.py fixtures/audit-v1.json
           python3 -m unittest discover -s tests -v
+          if python3 scripts/mainnet-gate.py --file release/mainnet-evidence.template.json; then echo 'ERROR: Mainnet NO-GO policy bypassed'; exit 1; fi
 
   fuzz-invariants:
     runs-on: ubuntu-latest
@@ -108,3 +128,75 @@ jobs:
           toolchain: 1.100.1
       - name: Mutation-test financial guards against real regression tests
         run: python3 scripts/check-mutations.py
+
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Install pinned Gitleaks scanner
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver=8.24.3
+          curl -fLsS "https://github.com/gitleaks/gitleaks/releases/download/v${ver}/gitleaks_${ver}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          echo "9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c  /tmp/gitleaks.tar.gz" | sha256sum -c --strict
+          mkdir -p /tmp/gitleaks
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp/gitleaks gitleaks
+          sudo install -m 0755 /tmp/gitleaks/gitleaks /usr/local/bin/gitleaks
+      - name: Scan full Git history and tracked worktree
+        run: |
+          gitleaks git --no-banner --exit-code 1 --redact --report-format json --report-path /tmp/gitleaks-report.json
+      - name: Retain redacted scan metadata
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: stelloc-secret-scan-${{ github.sha }}
+          path: /tmp/gitleaks-report.json
+          if-no-files-found: ignore
+          retention-days: 90
+
+  independent-rebuild:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+          targets: wasm32v1-none
+      - name: Install checksum-pinned Stellar CLI in independent runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="stellar-cli-${STELLAR_CLI_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fLsS "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_CLI_VERSION}/${archive}" -o "/tmp/${archive}"
+          echo "${STELLAR_CLI_ARCHIVE_SHA256}  /tmp/${archive}" | sha256sum -c --strict
+          mkdir /tmp/stellar-rebuild
+          tar xzf "/tmp/${archive}" -C /tmp/stellar-rebuild
+          sudo install -m 0755 /tmp/stellar-rebuild/stellar /usr/local/bin/stellar
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          name: stelloc-unaudited-testnet-candidate-${{ github.sha }}
+          path: independent-original
+      - name: Independently reproduce byte-identical candidate WASM
+        shell: bash
+        run: |
+          set -euo pipefail
+          stellar contract build --locked
+          original="independent-original/target/wasm32v1-none/release/stelloc_contracts.wasm"
+          rebuilt="target/wasm32v1-none/release/stelloc_contracts.wasm"
+          test -s "$original"
+          test -s "$rebuilt"
+          cmp "$original" "$rebuilt"
+          echo "PASS: separate clean GitHub Actions runner rebuilt byte-identical WASM"
+          python3 scripts/provenance.py --verify --wasm "$rebuilt" --out independent-original/artifacts/provenance.json --sbom independent-original/artifacts/sbom.cdx.json
+          sha256sum "$original" "$rebuilt" | tee independent-rebuild.sha256
+      - name: Retain independent reproduction evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: stelloc-independent-rebuild-${{ github.sha }}
+          path: independent-rebuild.sha256
+          retention-days: 90
+          if-no-files-found: error
